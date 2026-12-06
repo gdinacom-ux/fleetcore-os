@@ -13,7 +13,40 @@ import type {
 
 export interface TenantWithCounts extends Tenant {
   vehiclesCount: number;
+  driversCount: number;
   usersCount: number;
+  primaryAdmin?: {
+    id: string;
+    name: string;
+    email: string;
+    phone?: string;
+  } | null;
+}
+
+export interface CreateTenantBySuperAdminPayload {
+  name: string;
+  slug: string;
+  plan: 'BASIC' | 'PRO' | 'ENTERPRISE';
+  status: 'ACTIVE' | 'TRIAL' | 'SUSPENDED';
+  maxVehicles: number;
+  maxDrivers: number;
+  primaryColor?: string;
+  secondaryColor?: string;
+  logoDataUrl?: string;
+  adminName: string;
+  adminEmail: string;
+  adminPassword: string;
+  phone?: string;
+  trialDays?: number;
+}
+
+export interface UpdateTenantBySuperAdminPatch {
+  status?: TenantStatus;
+  extendTrialDays?: number;
+  plan?: string;
+  maxVehicles?: number;
+  maxDrivers?: number;
+  brandName?: string;
 }
 
 interface ApiEnvelope<T> {
@@ -26,6 +59,7 @@ interface FleetState {
   accessToken: string | null;
   user: SafeUser | null;
   tenant: Tenant | null;
+  impersonatorSession: { accessToken: string; user: SafeUser } | null;
   authError: string | null;
   loadingAuth: boolean;
 
@@ -53,11 +87,15 @@ interface FleetState {
 
   apiRequest: <T>(path: string, init?: RequestInit) => Promise<T>;
   refreshWorkspaceData: () => Promise<void>;
+  fetchTenants: () => Promise<void>;
   refreshPlatformTenants: () => Promise<void>;
-  updateTenantGovernance: (
-    tenantId: string,
-    patch: { status?: TenantStatus; extendTrialDays?: number; plan?: string },
-  ) => Promise<void>;
+  createTenant: (
+    payload: CreateTenantBySuperAdminPayload,
+  ) => Promise<{ tenant: Tenant; adminUser: SafeUser }>;
+  updateTenantStatus: (tenantId: string, patch: UpdateTenantBySuperAdminPatch) => Promise<Tenant>;
+  updateTenantGovernance: (tenantId: string, patch: UpdateTenantBySuperAdminPatch) => Promise<void>;
+  impersonateTenantAdmin: (tenantId: string) => Promise<void>;
+  exitImpersonation: () => Promise<void>;
   setTenant: (tenant: Tenant | null) => void;
   updateTenantBranding: (payload: {
     targetTenantId?: string;
@@ -76,6 +114,7 @@ export const useFleetStore = create<FleetState>((set, get) => ({
   accessToken: null,
   user: null,
   tenant: null,
+  impersonatorSession: null,
   authError: null,
   loadingAuth: false,
 
@@ -127,12 +166,13 @@ export const useFleetStore = create<FleetState>((set, get) => ({
         accessToken: json.data.accessToken,
         user: json.data.user,
         tenant: json.data.tenant,
+        impersonatorSession: null,
         loadingAuth: false,
         authError: null,
       });
 
       if (json.data.user.role === 'super_admin') {
-        await get().refreshPlatformTenants();
+        await get().fetchTenants();
       } else {
         await get().refreshWorkspaceData();
       }
@@ -164,6 +204,7 @@ export const useFleetStore = create<FleetState>((set, get) => ({
         accessToken: json.data.accessToken,
         user: json.data.user,
         tenant: json.data.tenant,
+        impersonatorSession: null,
         loadingAuth: false,
         authError: null,
       });
@@ -183,6 +224,7 @@ export const useFleetStore = create<FleetState>((set, get) => ({
       accessToken: null,
       user: null,
       tenant: null,
+      impersonatorSession: null,
       authError: null,
       vehicles: [],
       maintenancePlans: [],
@@ -225,24 +267,89 @@ export const useFleetStore = create<FleetState>((set, get) => ({
     }
   },
 
-  refreshPlatformTenants: async () => {
+  fetchTenants: async () => {
     const { user, apiRequest } = get();
     if (!user || user.role !== 'super_admin') return;
     set({ loadingData: true });
     try {
-      const platformTenants = await apiRequest<TenantWithCounts[]>('/api/tenants');
+      const platformTenants = await apiRequest<TenantWithCounts[]>('/api/superadmin/tenants');
       set({ platformTenants });
     } finally {
       set({ loadingData: false });
     }
   },
 
-  updateTenantGovernance: async (tenantId, patch) => {
-    await get().apiRequest(`/api/tenants/${tenantId}`, {
+  refreshPlatformTenants: async () => {
+    await get().fetchTenants();
+  },
+
+  createTenant: async (payload) => {
+    const created = await get().apiRequest<{ tenant: Tenant; adminUser: SafeUser }>('/api/superadmin/tenants', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    await get().fetchTenants();
+    return created;
+  },
+
+  updateTenantStatus: async (tenantId, patch) => {
+    const updated = await get().apiRequest<Tenant>(`/api/superadmin/tenants/${tenantId}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
     });
-    await get().refreshPlatformTenants();
+    await get().fetchTenants();
+    return updated;
+  },
+
+  updateTenantGovernance: async (tenantId, patch) => {
+    await get().updateTenantStatus(tenantId, patch);
+  },
+
+  impersonateTenantAdmin: async (tenantId) => {
+    const currentToken = get().accessToken;
+    const currentUser = get().user;
+    if (!currentToken || !currentUser || currentUser.role !== 'super_admin') {
+      throw new Error('Solo el Super Admin puede iniciar sesión como administrador de empresa.');
+    }
+
+    const session = await get().apiRequest<{ accessToken: string; user: SafeUser; tenant: Tenant }>(
+      `/api/superadmin/tenants/${tenantId}/impersonate`,
+      { method: 'POST' },
+    );
+
+    set({
+      impersonatorSession: { accessToken: currentToken, user: currentUser },
+      accessToken: session.accessToken,
+      user: session.user,
+      tenant: session.tenant,
+      vehicles: [],
+      maintenancePlans: [],
+      maintenanceRecords: [],
+      workOrders: [],
+      fuelLogs: [],
+      teamUsers: [],
+      dashboard: null,
+    });
+    await get().refreshWorkspaceData();
+  },
+
+  exitImpersonation: async () => {
+    const imp = get().impersonatorSession;
+    if (!imp) return;
+    set({
+      accessToken: imp.accessToken,
+      user: imp.user,
+      tenant: null,
+      impersonatorSession: null,
+      vehicles: [],
+      maintenancePlans: [],
+      maintenanceRecords: [],
+      workOrders: [],
+      fuelLogs: [],
+      teamUsers: [],
+      dashboard: null,
+    });
+    await get().fetchTenants();
   },
 
   setTenant: (tenant) => set({ tenant }),
@@ -254,7 +361,7 @@ export const useFleetStore = create<FleetState>((set, get) => ({
     });
     const currentUser = get().user;
     if (currentUser?.role === 'super_admin') {
-      await get().refreshPlatformTenants();
+      await get().fetchTenants();
       if (get().tenant?.id === data.tenant.id) {
         set({ tenant: data.tenant });
       }

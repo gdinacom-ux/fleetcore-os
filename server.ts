@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { superAdminRouter } from './src/server/routes/superadmin.routes.ts';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
 import http from 'http';
@@ -329,6 +330,7 @@ async function startServer() {
   app.use('/api/dashboard', dashboardRouter);
   app.use('/api/tenants', tenantRouter);
   app.use('/api/tenant/branding', brandingRouter);
+  app.use('/api/superadmin', superAdminRouter);
 
   // --- Error Handler ---
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
