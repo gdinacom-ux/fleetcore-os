@@ -87,6 +87,7 @@ model Tenant {
   status         TenantStatus @default(TRIAL)
   trialEndsAt    DateTime
   maxVehicles    Int          @default(100)
+  maxDrivers     Int          @default(50)
   createdAt      DateTime     @default(now())
   updatedAt      DateTime     @updatedAt
 
