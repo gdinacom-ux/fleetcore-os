@@ -7,9 +7,21 @@ const JWT_EXPIRES_IN = '7d';
 
 const loginAttempts = new Map<string, { count: number; lockUntil?: number }>();
 
+export interface JwtPayload {
+  sub: string;
+  email: string;
+  role: string;
+  tenantId?: string | null;
+  name: string;
+}
+
+export type StoredUserRecord = User;
+
 export function generateSalt(): string {
   return crypto.randomBytes(16).toString('hex');
 }
+
+export const generatePasswordSalt = generateSalt;
 
 export function hashPassword(password: string, salt: string): string {
   return crypto.pbkdf2Sync(password, salt, 1000, 64, 'sha512').toString('hex');
@@ -32,6 +44,14 @@ export function issueAccessToken(user: Pick<User, 'id' | 'email' | 'role' | 'ten
     JWT_SECRET,
     { expiresIn: JWT_EXPIRES_IN }
   );
+}
+
+export function verifyAccessToken(token: string): JwtPayload | null {
+  try {
+    return jwt.verify(token, JWT_SECRET) as JwtPayload;
+  } catch {
+    return null;
+  }
 }
 
 export function sanitizeUser(user: User) {
