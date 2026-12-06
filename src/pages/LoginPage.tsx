@@ -266,13 +266,15 @@ export const LoginPage: React.FC = () => {
                       <button
                         key={acc.email}
                         type="button"
+                        disabled={loadingAuth}
                         onClick={() => {
+                          if (loadingAuth) return;
                           selectPublicTenantBySlug(acc.slug);
                           setEmail(acc.email);
                           setPassword(acc.password);
                           void login(acc.email, acc.password);
                         }}
-                        className="text-left p-2.5 rounded-lg border border-slate-200 hover:bg-slate-50 transition-colors input-tenant-focus"
+                        className="text-left p-2.5 rounded-lg border border-slate-200 hover:bg-slate-50 transition-colors input-tenant-focus cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                       >
                         <div className="text-xs font-semibold text-slate-900">{acc.roleLabel}</div>
                         <div className="text-[11px] text-slate-500 truncate">{acc.company}</div>

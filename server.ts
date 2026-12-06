@@ -1,5 +1,4 @@
 import 'dotenv/config';
-import { superAdminRouter } from './src/server/routes/superadmin.routes.ts';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
 import http from 'http';
@@ -38,6 +37,7 @@ import { fuelRouter } from './src/server/routes/fuel.routes.ts';
 import { dashboardRouter } from './src/server/routes/dashboard.routes.ts';
 import { tenantRouter } from './src/server/routes/tenant.routes.ts';
 import { brandingRouter } from './src/server/routes/branding.routes.ts';
+import { superAdminRouter } from './src/server/routes/superadmin.routes.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -104,7 +104,7 @@ async function startServer() {
   app.post('/api/auth/login', async (req, res, next) => {
     try {
       const schema = z.object({
-        email: z.string().email('Ingresa un correo electrónico válido.'),
+        email: z.string().trim().email('Ingresa un correo electrónico válido.'),
         password: z.string().min(1, 'La contraseña es obligatoria.'),
       });
       const parsed = schema.safeParse(req.body);
@@ -329,8 +329,8 @@ async function startServer() {
   app.use('/api/fuel', fuelRouter);
   app.use('/api/dashboard', dashboardRouter);
   app.use('/api/tenants', tenantRouter);
-  app.use('/api/tenant/branding', brandingRouter);
   app.use('/api/superadmin', superAdminRouter);
+  app.use('/api/tenant/branding', brandingRouter);
 
   // --- Error Handler ---
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
@@ -354,6 +354,21 @@ async function startServer() {
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
+    });
+    app.get('/@vite/client', async (_req, res, next) => {
+      try {
+        const result = await vite.transformRequest('/@vite/client');
+        if (!result?.code) return next();
+        const patched = result.code.replace(
+          /const transport = normalizeModuleRunnerTransport\(\(\(\) => \{[\s\S]*?\}\)\(\)\);/,
+          'const transport = normalizeModuleRunnerTransport({ connect() {}, disconnect() {}, send() {} });',
+        );
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        return res.send(patched);
+      } catch {
+        return next();
+      }
     });
     app.use(vite.middlewares);
   } else {

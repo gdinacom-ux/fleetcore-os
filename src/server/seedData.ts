@@ -42,6 +42,15 @@ export interface SeedDatabase {
   fuelLogs: Array<Omit<FuelLog, 'vehiclePlate' | 'vehicleLabel' | 'driverName'>>;
 }
 
+export const DEMO_ACCOUNT_CREDENTIALS: Record<string, string> = {
+  'superadmin@fleetcore.io': 'SuperAdmin123!',
+  'admin@andina.com': 'Admin123!',
+  'taller@andina.com': 'Mecanico123!',
+  'conductor@andina.com': 'Conductor123!',
+  'luisa.gomez@andina.com': 'Conductor123!',
+  'admin@cargarapida.mx': 'Admin123!',
+};
+
 function makeCreds(password: string) {
   const salt = generatePasswordSalt();
   return { salt, passwordHash: hashPassword(password, salt) };
@@ -74,6 +83,7 @@ export function buildSeedDatabase(): SeedDatabase {
       status: 'TRIAL',
       trialEndsAt: iso(11),
       maxVehicles: 100,
+      maxDrivers: 50,
       createdAt: iso(-3),
       updatedAt: iso(-1),
     },
@@ -98,17 +108,18 @@ export function buildSeedDatabase(): SeedDatabase {
       status: 'ACTIVE',
       trialEndsAt: iso(30),
       maxVehicles: 500,
+      maxDrivers: 250,
       createdAt: iso(-45),
       updatedAt: iso(-2),
     },
   ];
 
-  const superCreds = makeCreds('SuperAdmin123!');
-  const adminCreds = makeCreds('Admin123!');
-  const mechCreds = makeCreds('Mecanico123!');
-  const driver1Creds = makeCreds('Conductor123!');
-  const driver2Creds = makeCreds('Conductor123!');
-  const cargaAdminCreds = makeCreds('Admin123!');
+  const superCreds = makeCreds(DEMO_ACCOUNT_CREDENTIALS['superadmin@fleetcore.io']);
+  const adminCreds = makeCreds(DEMO_ACCOUNT_CREDENTIALS['admin@andina.com']);
+  const mechCreds = makeCreds(DEMO_ACCOUNT_CREDENTIALS['taller@andina.com']);
+  const driver1Creds = makeCreds(DEMO_ACCOUNT_CREDENTIALS['conductor@andina.com']);
+  const driver2Creds = makeCreds(DEMO_ACCOUNT_CREDENTIALS['luisa.gomez@andina.com']);
+  const cargaAdminCreds = makeCreds(DEMO_ACCOUNT_CREDENTIALS['admin@cargarapida.mx']);
 
   const users: StoredUserRecord[] = [
     {

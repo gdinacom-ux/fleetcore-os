@@ -5,7 +5,8 @@ import path from 'path';
 import { Pool } from 'pg';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient, type Prisma } from '@prisma/client';
-import { buildSeedDatabase } from '../seedData.ts';
+import { buildSeedDatabase, DEMO_ACCOUNT_CREDENTIALS } from '../seedData.ts';
+import { verifyPassword } from '../services/auth.service.ts';
 import type { Role } from '../../types/fleet.ts';
 
 // ---------------------------------------------------------------------------
@@ -148,9 +149,22 @@ async function activatePool(candidatePool: Pool): Promise<void> {
   void oldPool.end().catch(() => {});
 }
 
-async function ensureSchemaReady(pool: Pool): Promise<void> {
+async function runSchemaStep(pool: Pool, label: string, sql: string): Promise<void> {
   try {
-    await pool.query(`
+    await pool.query(sql);
+  } catch (err) {
+    console.warn(
+      `[PostgreSQL] Aviso en paso de esquema (${label}):`,
+      err instanceof Error ? err.message : String(err),
+    );
+  }
+}
+
+async function ensureSchemaReady(pool: Pool): Promise<void> {
+  await runSchemaStep(
+    pool,
+    'enums',
+    `
       DO $$ BEGIN CREATE TYPE "TenantStatus" AS ENUM ('TRIAL', 'ACTIVE', 'SUSPENDED', 'EXPIRED'); EXCEPTION WHEN duplicate_object THEN null; END $$;
       DO $$ BEGIN CREATE TYPE "Role" AS ENUM ('super_admin', 'tenant_admin', 'mechanic', 'driver'); EXCEPTION WHEN duplicate_object THEN null; END $$;
       DO $$ BEGIN CREATE TYPE "VehicleStatus" AS ENUM ('ACTIVE', 'IN_SHOP', 'INACTIVE'); EXCEPTION WHEN duplicate_object THEN null; END $$;
@@ -158,7 +172,25 @@ async function ensureSchemaReady(pool: Pool): Promise<void> {
       DO $$ BEGIN CREATE TYPE "MaintenanceType" AS ENUM ('PREVENTIVE', 'CORRECTIVE', 'INSPECTION'); EXCEPTION WHEN duplicate_object THEN null; END $$;
       DO $$ BEGIN CREATE TYPE "WorkOrderStatus" AS ENUM ('PENDING', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'); EXCEPTION WHEN duplicate_object THEN null; END $$;
       DO $$ BEGIN CREATE TYPE "WorkOrderPriority" AS ENUM ('LOW', 'MEDIUM', 'HIGH', 'URGENT'); EXCEPTION WHEN duplicate_object THEN null; END $$;
+    `,
+  );
 
+  // PostgreSQL requiere ALTER TYPE ... ADD VALUE fuera de bloques multi-sentencia/transacción
+  for (const roleVal of ['super_admin', 'tenant_admin', 'mechanic', 'driver']) {
+    await runSchemaStep(pool, `Role:${roleVal}`, `ALTER TYPE "Role" ADD VALUE IF NOT EXISTS '${roleVal}'`);
+  }
+  for (const statusVal of ['TRIAL', 'ACTIVE', 'SUSPENDED', 'EXPIRED']) {
+    await runSchemaStep(
+      pool,
+      `TenantStatus:${statusVal}`,
+      `ALTER TYPE "TenantStatus" ADD VALUE IF NOT EXISTS '${statusVal}'`,
+    );
+  }
+
+  await runSchemaStep(
+    pool,
+    'Tenant',
+    `
       CREATE TABLE IF NOT EXISTS "Tenant" (
         "id" TEXT NOT NULL,
         "slug" TEXT NOT NULL,
@@ -180,12 +212,15 @@ async function ensureSchemaReady(pool: Pool): Promise<void> {
         "status" "TenantStatus" NOT NULL DEFAULT 'TRIAL',
         "trialEndsAt" TIMESTAMP(3) NOT NULL DEFAULT (CURRENT_TIMESTAMP + INTERVAL '14 days'),
         "maxVehicles" INTEGER NOT NULL DEFAULT 100,
+        "maxDrivers" INTEGER NOT NULL DEFAULT 25,
         "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
         "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
         CONSTRAINT "Tenant_pkey" PRIMARY KEY ("id")
       );
       CREATE UNIQUE INDEX IF NOT EXISTS "Tenant_slug_key" ON "Tenant"("slug");
 
+      ALTER TABLE "Tenant" ADD COLUMN IF NOT EXISTS "brandName" TEXT;
+      ALTER TABLE "Tenant" ADD COLUMN IF NOT EXISTS "shortName" TEXT NOT NULL DEFAULT 'FLEET';
       ALTER TABLE "Tenant" ADD COLUMN IF NOT EXISTS "logoUrl" TEXT;
       ALTER TABLE "Tenant" ADD COLUMN IF NOT EXISTS "faviconUrl" TEXT;
       ALTER TABLE "Tenant" ADD COLUMN IF NOT EXISTS "primaryColor" TEXT NOT NULL DEFAULT '#0f172a';
@@ -201,6 +236,7 @@ async function ensureSchemaReady(pool: Pool): Promise<void> {
       ALTER TABLE "Tenant" ADD COLUMN IF NOT EXISTS "plan" TEXT NOT NULL DEFAULT 'pro';
       ALTER TABLE "Tenant" ADD COLUMN IF NOT EXISTS "trialEndsAt" TIMESTAMP(3) NOT NULL DEFAULT (CURRENT_TIMESTAMP + INTERVAL '14 days');
       ALTER TABLE "Tenant" ADD COLUMN IF NOT EXISTS "maxVehicles" INTEGER NOT NULL DEFAULT 100;
+      ALTER TABLE "Tenant" ADD COLUMN IF NOT EXISTS "maxDrivers" INTEGER NOT NULL DEFAULT 25;
       ALTER TABLE "Tenant" ADD COLUMN IF NOT EXISTS "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP;
       ALTER TABLE "Tenant" ADD COLUMN IF NOT EXISTS "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP;
       CREATE INDEX IF NOT EXISTS "Tenant_customDomain_idx" ON "Tenant"("customDomain");
@@ -236,7 +272,13 @@ async function ensureSchemaReady(pool: Pool): Promise<void> {
           ALTER TABLE "Tenant" ALTER COLUMN "status" SET DEFAULT 'TRIAL'::"TenantStatus";
         END IF;
       END $$;
+    `,
+  );
 
+  await runSchemaStep(
+    pool,
+    'User',
+    `
       CREATE TABLE IF NOT EXISTS "User" (
         "id" TEXT NOT NULL,
         "tenantId" TEXT,
@@ -256,13 +298,23 @@ async function ensureSchemaReady(pool: Pool): Promise<void> {
       );
       CREATE UNIQUE INDEX IF NOT EXISTS "User_email_key" ON "User"("email");
 
+      ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "tenantId" TEXT;
+      ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "passwordHash" TEXT NOT NULL DEFAULT '';
+      ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "salt" TEXT NOT NULL DEFAULT '';
+      ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "mustChangePassword" BOOLEAN NOT NULL DEFAULT false;
+      ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "role" "Role" NOT NULL DEFAULT 'driver';
+      ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "name" TEXT NOT NULL DEFAULT '';
       ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "phone" TEXT;
       ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "licenseNumber" TEXT;
       ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "specialty" TEXT;
-      ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "mustChangePassword" BOOLEAN NOT NULL DEFAULT false;
       ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "active" BOOLEAN NOT NULL DEFAULT true;
       ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP;
       ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP;
+
+      -- Garantizar que tenantId sea nullable para super_admin incluso en esquemas legados
+      DO $$ BEGIN ALTER TABLE "User" ALTER COLUMN "tenantId" DROP NOT NULL; EXCEPTION WHEN undefined_column THEN null; END $$;
+      DO $$ BEGIN ALTER TABLE "User" ALTER COLUMN "password" DROP NOT NULL; EXCEPTION WHEN undefined_column THEN null; END $$;
+      DO $$ BEGIN ALTER TABLE "User" ALTER COLUMN "username" DROP NOT NULL; EXCEPTION WHEN undefined_column THEN null; END $$;
 
       DO $$
       BEGIN
@@ -292,7 +344,13 @@ async function ensureSchemaReady(pool: Pool): Promise<void> {
 
       CREATE INDEX IF NOT EXISTS "User_tenantId_idx" ON "User"("tenantId");
       CREATE INDEX IF NOT EXISTS "User_tenantId_role_active_idx" ON "User"("tenantId", "role", "active");
+    `,
+  );
 
+  await runSchemaStep(
+    pool,
+    'DomainTables',
+    `
       CREATE TABLE IF NOT EXISTS "Vehicle" (
         "id" TEXT NOT NULL,
         "tenantId" TEXT NOT NULL,
@@ -451,6 +509,12 @@ async function ensureSchemaReady(pool: Pool): Promise<void> {
       );
       CREATE INDEX IF NOT EXISTS "FuelLog_tenantId_idx" ON "FuelLog"("tenantId");
 
+      CREATE TABLE IF NOT EXISTS "RevokedRefreshToken" (
+        "jti" TEXT NOT NULL,
+        "revokedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT "RevokedRefreshToken_pkey" PRIMARY KEY ("jti")
+      );
+
       CREATE TABLE IF NOT EXISTS "AuditLog" (
         "id" TEXT NOT NULL,
         "tenantId" TEXT NOT NULL,
@@ -465,26 +529,28 @@ async function ensureSchemaReady(pool: Pool): Promise<void> {
         CONSTRAINT "AuditLog_pkey" PRIMARY KEY ("id")
       );
       CREATE INDEX IF NOT EXISTS "AuditLog_tenantId_idx" ON "AuditLog"("tenantId");
-    `);
-  } catch (err) {
-    console.warn(
-      '[PostgreSQL] Error sincronizando esquema FleetCore:',
-      err instanceof Error ? err.message : String(err),
-    );
-  }
+    `,
+  );
 }
 
-async function seedFleetDataIfMissing(): Promise<void> {
-  try {
-    const existingAdmin = await prisma.user.findUnique({ where: { email: 'admin@andina.com' } });
-    if (existingAdmin) return;
+export async function syncSeedDatabaseToPostgres(): Promise<void> {
+  const seed = buildSeedDatabase();
+  const shouldSyncDemoCredentials =
+    process.env.VITE_SHOW_DEMO_CREDENTIALS !== 'false' && process.env.SEED_SYNC_DEMO_CREDENTIALS !== 'false';
 
-    const seed = buildSeedDatabase();
-    for (const t of seed.tenants) {
-      await prisma.tenant.upsert({
-        where: { slug: t.slug },
-        create: {
-          id: t.id,
+  const tenantIdMap = new Map<string, string>();
+  for (const t of seed.tenants) {
+    try {
+      const existingBySlug = await prisma.tenant.findUnique({ where: { slug: t.slug } });
+      if (existingBySlug) {
+        tenantIdMap.set(t.id, existingBySlug.id);
+        continue;
+      }
+      const existingById = await prisma.tenant.findUnique({ where: { id: t.id } });
+      const targetId = existingById ? `${t.id}-${crypto.randomBytes(3).toString('hex')}` : t.id;
+      const created = await prisma.tenant.create({
+        data: {
+          id: targetId,
           slug: t.slug,
           brandName: t.brandName,
           shortName: t.shortName,
@@ -504,178 +570,254 @@ async function seedFleetDataIfMissing(): Promise<void> {
           status: t.status,
           trialEndsAt: new Date(t.trialEndsAt),
           maxVehicles: t.maxVehicles,
+          maxDrivers: t.maxDrivers,
         },
-        update: {},
       });
+      tenantIdMap.set(t.id, created.id);
+    } catch (err) {
+      console.error(
+        `[PostgreSQL] Error sincronizando tenant (${t.slug}):`,
+        err instanceof Error ? err.message : String(err),
+      );
     }
+  }
 
-    for (const u of seed.users) {
-      await prisma.user.upsert({
-        where: { email: u.email.toLowerCase() },
-        create: {
-          id: u.id,
-          tenantId: u.tenantId,
-          email: u.email.toLowerCase(),
-          passwordHash: u.passwordHash,
-          salt: u.salt,
-          mustChangePassword: u.mustChangePassword,
-          role: u.role,
-          name: u.name,
-          phone: u.phone || null,
-          licenseNumber: u.licenseNumber || null,
-          specialty: u.specialty || null,
-          active: u.active,
-        },
-        update: {},
+  const userIdMap = new Map<string, string>();
+  for (const u of seed.users) {
+    const normalizedEmail = u.email.trim().toLowerCase();
+    const targetTenantId = u.tenantId ? (tenantIdMap.get(u.tenantId) ?? u.tenantId) : null;
+    try {
+      const existing = await prisma.user.findFirst({
+        where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
       });
-    }
 
-    for (const v of seed.vehicles) {
-      await prisma.vehicle.upsert({
-        where: { id: v.id },
-        create: {
-          id: v.id,
-          tenantId: v.tenantId,
-          plate: v.plate,
-          brand: v.brand,
-          model: v.model,
-          year: v.year,
-          vin: v.vin,
-          fuelType: v.fuelType,
-          currentOdometer: v.currentOdometer,
-          baselineKmPerUnit: v.baselineKmPerUnit,
-          status: v.status,
-          assignedDriverId: v.assignedDriverId || null,
-          notes: v.notes || null,
-        },
-        update: {},
-      });
-    }
+      if (!existing) {
+        const idConflict = await prisma.user.findUnique({ where: { id: u.id } });
+        const targetId = idConflict ? `usr-${crypto.randomBytes(6).toString('hex')}` : u.id;
+        const created = await prisma.user.create({
+          data: {
+            id: targetId,
+            tenantId: targetTenantId,
+            email: normalizedEmail,
+            passwordHash: u.passwordHash,
+            salt: u.salt,
+            mustChangePassword: u.mustChangePassword,
+            role: u.role,
+            name: u.name,
+            phone: u.phone || null,
+            licenseNumber: u.licenseNumber || null,
+            specialty: u.specialty || null,
+            active: u.active,
+          },
+        });
+        userIdMap.set(u.id, created.id);
+        console.log(`[PostgreSQL] Usuario semilla creado: ${normalizedEmail} (${u.role})`);
+        continue;
+      }
 
-    for (const p of seed.maintenancePlans) {
-      await prisma.maintenancePlan.upsert({
-        where: { id: p.id },
-        create: {
-          id: p.id,
-          tenantId: p.tenantId,
-          vehicleId: p.vehicleId,
-          name: p.name,
-          description: p.description,
-          maintenanceType: p.maintenanceType,
-          intervalKm: p.intervalKm,
-          intervalDays: p.intervalDays,
-          warningThresholdKm: p.warningThresholdKm,
-          warningThresholdDays: p.warningThresholdDays,
-          lastPerformedKm: p.lastPerformedKm,
-          lastPerformedAt: new Date(p.lastPerformedAt),
-          nextDueKm: p.nextDueKm,
-          nextDueAt: p.nextDueAt ? new Date(p.nextDueAt) : null,
-          notifyDriver: p.notifyDriver,
-          notifyAdmin: p.notifyAdmin,
-          active: p.active,
-        },
-        update: {},
-      });
-    }
+      userIdMap.set(u.id, existing.id);
+      const demoPassword = DEMO_ACCOUNT_CREDENTIALS[normalizedEmail];
+      const hasValidCreds =
+        Boolean(existing.salt && existing.passwordHash) &&
+        (!demoPassword || verifyPassword(demoPassword, existing.salt, existing.passwordHash));
 
-    for (const wo of seed.workOrders) {
-      await prisma.workOrder.upsert({
-        where: { id: wo.id },
-        create: {
-          id: wo.id,
-          tenantId: wo.tenantId,
-          code: wo.code,
-          vehicleId: wo.vehicleId,
-          reportedById: wo.reportedById || null,
-          assignedMechanicId: wo.assignedMechanicId || null,
-          externalWorkshop: wo.externalWorkshop || null,
-          title: wo.title,
-          failureDescription: wo.failureDescription,
-          maintenanceType: wo.maintenanceType,
-          priority: wo.priority,
-          status: wo.status,
-          odometerAtReport: wo.odometerAtReport,
-          laborCost: wo.laborCost,
-          partsCost: wo.partsCost,
-          totalCost: wo.totalCost,
-          evidenceUrls: wo.evidenceUrls,
-          resolutionNotes: wo.resolutionNotes || null,
-          startedAt: wo.startedAt ? new Date(wo.startedAt) : null,
-          completedAt: wo.completedAt ? new Date(wo.completedAt) : null,
-        },
-        update: {},
-      });
-    }
+      const needsRepair =
+        existing.email !== normalizedEmail ||
+        existing.role !== u.role ||
+        !existing.active ||
+        (u.role === 'super_admin' && existing.tenantId !== null) ||
+        !existing.salt ||
+        !existing.passwordHash ||
+        (shouldSyncDemoCredentials && Boolean(demoPassword) && !hasValidCreds);
 
-    for (const sp of seed.spareParts) {
-      await prisma.sparePart.upsert({
-        where: { id: sp.id },
-        create: {
-          id: sp.id,
-          tenantId: sp.tenantId,
-          workOrderId: sp.workOrderId,
-          sku: sp.sku || null,
-          name: sp.name,
-          category: sp.category,
-          quantity: sp.quantity,
-          unitCost: sp.unitCost,
-          totalCost: sp.totalCost,
-          supplier: sp.supplier || null,
-        },
-        update: {},
-      });
+      if (needsRepair) {
+        await prisma.user.update({
+          where: { id: existing.id },
+          data: {
+            email: normalizedEmail,
+            role: u.role,
+            tenantId: u.role === 'super_admin' ? null : (existing.tenantId ?? targetTenantId),
+            active: true,
+            mustChangePassword: false,
+            ...((!existing.salt || !existing.passwordHash || (shouldSyncDemoCredentials && !hasValidCreds))
+              ? { salt: u.salt, passwordHash: u.passwordHash }
+              : {}),
+          },
+        });
+        console.log(`[PostgreSQL] Credenciales/rol sincronizados para ${normalizedEmail} (${u.role}).`);
+      }
+    } catch (err) {
+      console.error(
+        `[PostgreSQL] Error sincronizando usuario (${normalizedEmail}):`,
+        err instanceof Error ? err.message : String(err),
+      );
     }
+  }
 
-    for (const rec of seed.maintenanceRecords) {
-      await prisma.maintenanceRecord.upsert({
-        where: { id: rec.id },
-        create: {
-          id: rec.id,
-          tenantId: rec.tenantId,
-          vehicleId: rec.vehicleId,
-          planId: rec.planId || null,
-          workOrderId: rec.workOrderId || null,
-          maintenanceType: rec.maintenanceType,
-          title: rec.title,
-          description: rec.description || null,
-          performedAt: new Date(rec.performedAt),
-          odometerAtService: rec.odometerAtService,
-          laborCost: rec.laborCost,
-          partsCost: rec.partsCost,
-          totalCost: rec.totalCost,
-          performedBy: rec.performedBy,
-          receiptUrl: rec.receiptUrl || null,
-        },
-        update: {},
-      });
-    }
+  const andinaId = tenantIdMap.get('tenant-andina-01') ?? 'tenant-andina-01';
+  const existingVehiclesCount = await prisma.vehicle.count({ where: { tenantId: andinaId } }).catch(() => 0);
+  if (existingVehiclesCount > 0) {
+    return;
+  }
 
-    for (const fl of seed.fuelLogs) {
-      await prisma.fuelLog.upsert({
-        where: { id: fl.id },
-        create: {
-          id: fl.id,
-          tenantId: fl.tenantId,
-          vehicleId: fl.vehicleId,
-          driverId: fl.driverId || null,
-          loggedAt: new Date(fl.loggedAt),
-          odometerKm: fl.odometerKm,
-          previousOdometerKm: fl.previousOdometerKm ?? null,
-          distanceKm: fl.distanceKm,
-          volumeUnits: fl.volumeUnits,
-          unitPrice: fl.unitPrice,
-          totalCost: fl.totalCost,
-          kmPerUnit: fl.kmPerUnit ?? null,
-          isAnomalous: fl.isAnomalous,
-          anomalyReason: fl.anomalyReason || null,
-          stationName: fl.stationName || null,
-          receiptUrl: fl.receiptUrl || null,
-          notes: fl.notes || null,
-        },
-        update: {},
-      });
-    }
-    console.log('[PostgreSQL] Datos semilla de FleetCore OS inicializados.');
+  const vehicleIdMap = new Map<string, string>();
+  for (const v of seed.vehicles) {
+    const resolvedTenantId = tenantIdMap.get(v.tenantId) ?? v.tenantId;
+    const resolvedDriverId = v.assignedDriverId ? (userIdMap.get(v.assignedDriverId) ?? v.assignedDriverId) : null;
+    await prisma.vehicle.upsert({
+      where: { tenantId_plate: { tenantId: resolvedTenantId, plate: v.plate } },
+      create: {
+        id: v.id,
+        tenantId: resolvedTenantId,
+        plate: v.plate,
+        brand: v.brand,
+        model: v.model,
+        year: v.year,
+        vin: v.vin,
+        fuelType: v.fuelType,
+        currentOdometer: v.currentOdometer,
+        baselineKmPerUnit: v.baselineKmPerUnit,
+        status: v.status,
+        assignedDriverId: resolvedDriverId,
+        notes: v.notes || null,
+      },
+      update: {},
+    });
+    vehicleIdMap.set(v.id, v.id);
+  }
+
+  for (const p of seed.maintenancePlans) {
+    await prisma.maintenancePlan.upsert({
+      where: { id: p.id },
+      create: {
+        id: p.id,
+        tenantId: tenantIdMap.get(p.tenantId) ?? p.tenantId,
+        vehicleId: vehicleIdMap.get(p.vehicleId) ?? p.vehicleId,
+        name: p.name,
+        description: p.description,
+        maintenanceType: p.maintenanceType,
+        intervalKm: p.intervalKm,
+        intervalDays: p.intervalDays,
+        warningThresholdKm: p.warningThresholdKm,
+        warningThresholdDays: p.warningThresholdDays,
+        lastPerformedKm: p.lastPerformedKm,
+        lastPerformedAt: new Date(p.lastPerformedAt),
+        nextDueKm: p.nextDueKm,
+        nextDueAt: p.nextDueAt ? new Date(p.nextDueAt) : null,
+        notifyDriver: p.notifyDriver,
+        notifyAdmin: p.notifyAdmin,
+        active: p.active,
+      },
+      update: {},
+    });
+  }
+
+  for (const wo of seed.workOrders) {
+    await prisma.workOrder.upsert({
+      where: { id: wo.id },
+      create: {
+        id: wo.id,
+        tenantId: tenantIdMap.get(wo.tenantId) ?? wo.tenantId,
+        code: wo.code,
+        vehicleId: vehicleIdMap.get(wo.vehicleId) ?? wo.vehicleId,
+        reportedById: wo.reportedById ? (userIdMap.get(wo.reportedById) ?? wo.reportedById) : null,
+        assignedMechanicId: wo.assignedMechanicId
+          ? (userIdMap.get(wo.assignedMechanicId) ?? wo.assignedMechanicId)
+          : null,
+        externalWorkshop: wo.externalWorkshop || null,
+        title: wo.title,
+        failureDescription: wo.failureDescription,
+        maintenanceType: wo.maintenanceType,
+        priority: wo.priority,
+        status: wo.status,
+        odometerAtReport: wo.odometerAtReport,
+        laborCost: wo.laborCost,
+        partsCost: wo.partsCost,
+        totalCost: wo.totalCost,
+        evidenceUrls: wo.evidenceUrls,
+        resolutionNotes: wo.resolutionNotes || null,
+        startedAt: wo.startedAt ? new Date(wo.startedAt) : null,
+        completedAt: wo.completedAt ? new Date(wo.completedAt) : null,
+      },
+      update: {},
+    });
+  }
+
+  for (const sp of seed.spareParts) {
+    await prisma.sparePart.upsert({
+      where: { id: sp.id },
+      create: {
+        id: sp.id,
+        tenantId: tenantIdMap.get(sp.tenantId) ?? sp.tenantId,
+        workOrderId: sp.workOrderId,
+        sku: sp.sku || null,
+        name: sp.name,
+        category: sp.category,
+        quantity: sp.quantity,
+        unitCost: sp.unitCost,
+        totalCost: sp.totalCost,
+        supplier: sp.supplier || null,
+      },
+      update: {},
+    });
+  }
+
+  for (const rec of seed.maintenanceRecords) {
+    await prisma.maintenanceRecord.upsert({
+      where: { id: rec.id },
+      create: {
+        id: rec.id,
+        tenantId: tenantIdMap.get(rec.tenantId) ?? rec.tenantId,
+        vehicleId: vehicleIdMap.get(rec.vehicleId) ?? rec.vehicleId,
+        planId: rec.planId || null,
+        workOrderId: rec.workOrderId || null,
+        maintenanceType: rec.maintenanceType,
+        title: rec.title,
+        description: rec.description || null,
+        performedAt: new Date(rec.performedAt),
+        odometerAtService: rec.odometerAtService,
+        laborCost: rec.laborCost,
+        partsCost: rec.partsCost,
+        totalCost: rec.totalCost,
+        performedBy: rec.performedBy,
+        receiptUrl: rec.receiptUrl || null,
+      },
+      update: {},
+    });
+  }
+
+  for (const fl of seed.fuelLogs) {
+    await prisma.fuelLog.upsert({
+      where: { id: fl.id },
+      create: {
+        id: fl.id,
+        tenantId: tenantIdMap.get(fl.tenantId) ?? fl.tenantId,
+        vehicleId: vehicleIdMap.get(fl.vehicleId) ?? fl.vehicleId,
+        driverId: fl.driverId ? (userIdMap.get(fl.driverId) ?? fl.driverId) : null,
+        loggedAt: new Date(fl.loggedAt),
+        odometerKm: fl.odometerKm,
+        previousOdometerKm: fl.previousOdometerKm ?? null,
+        distanceKm: fl.distanceKm,
+        volumeUnits: fl.volumeUnits,
+        unitPrice: fl.unitPrice,
+        totalCost: fl.totalCost,
+        kmPerUnit: fl.kmPerUnit ?? null,
+        isAnomalous: fl.isAnomalous,
+        anomalyReason: fl.anomalyReason || null,
+        stationName: fl.stationName || null,
+        receiptUrl: fl.receiptUrl || null,
+        notes: fl.notes || null,
+      },
+      update: {},
+    });
+  }
+
+  console.log('[PostgreSQL] Datos semilla de FleetCore OS inicializados.');
+}
+
+async function seedFleetDataIfMissing(): Promise<void> {
+  try {
+    await syncSeedDatabaseToPostgres();
   } catch (err) {
     console.warn(
       '[PostgreSQL] Error ejecutando seed automático:',

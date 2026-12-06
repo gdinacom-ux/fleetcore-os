@@ -98,7 +98,9 @@ export class FleetRepository {
     if (!isDatabaseConnected()) {
       return getMemoryDb().users.find((u) => u.email.toLowerCase() === normalized) || null;
     }
-    const row = await prisma.user.findUnique({ where: { email: normalized } });
+    const row =
+      (await prisma.user.findUnique({ where: { email: normalized } })) ??
+      (await prisma.user.findFirst({ where: { email: { equals: normalized, mode: 'insensitive' } } }));
     if (!row) return null;
     return {
       id: row.id,

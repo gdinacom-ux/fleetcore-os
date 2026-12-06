@@ -171,10 +171,14 @@ export const useFleetStore = create<FleetState>((set, get) => ({
         authError: null,
       });
 
-      if (json.data.user.role === 'super_admin') {
-        await get().fetchTenants();
-      } else {
-        await get().refreshWorkspaceData();
+      try {
+        if (json.data.user.role === 'super_admin') {
+          await get().fetchTenants();
+        } else {
+          await get().refreshWorkspaceData();
+        }
+      } catch (hydrateErr) {
+        console.warn('[FleetCore] Error cargando datos iniciales tras login:', hydrateErr);
       }
       return true;
     } catch (err) {
