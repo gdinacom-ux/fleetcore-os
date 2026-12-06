@@ -3,6 +3,7 @@ import { isDatabaseConnected, prisma } from '../config/prisma.ts';
 import { buildSeedDatabase, type SeedDatabase, type SeedMaintenancePlan } from '../seedData.ts';
 import {
   generatePasswordSalt,
+  generateSalt,
   hashPassword,
   type StoredUserRecord,
 } from '../services/auth.service.ts';
@@ -255,6 +256,7 @@ export class FleetRepository {
     status: string;
     trialEndsAt: Date;
     maxVehicles: number;
+    maxDrivers: number;
     createdAt: Date;
     updatedAt: Date;
   }): Tenant {
@@ -279,6 +281,7 @@ export class FleetRepository {
       status: row.status as TenantStatus,
       trialEndsAt: row.trialEndsAt.toISOString(),
       maxVehicles: row.maxVehicles,
+      maxDrivers: row.maxDrivers,
       createdAt: row.createdAt.toISOString(),
       updatedAt: row.updatedAt.toISOString(),
     };
@@ -383,24 +386,55 @@ export class FleetRepository {
     return this.mapTenantRow(row);
   }
 
-  async listTenants(): Promise<Array<Tenant & { vehiclesCount: number; usersCount: number }>> {
+  async listTenants(): Promise<
+    Array<
+      Tenant & {
+        vehiclesCount: number;
+        driversCount: number;
+        usersCount: number;
+        primaryAdmin: { id: string; name: string; email: string; phone?: string } | null;
+      }
+    >
+  > {
     if (!isDatabaseConnected()) {
       const db = getMemoryDb();
-      return db.tenants.map((t) => ({
-        ...t,
-        vehiclesCount: db.vehicles.filter((v) => v.tenantId === t.id).length,
-        usersCount: db.users.filter((u) => u.tenantId === t.id).length,
-      }));
+      return db.tenants.map((t) => {
+        const tenantUsers = db.users.filter((u) => u.tenantId === t.id);
+        const admin = tenantUsers.find((u) => u.role === 'tenant_admin' && u.active) || null;
+        return {
+          ...t,
+          vehiclesCount: db.vehicles.filter((v) => v.tenantId === t.id).length,
+          driversCount: tenantUsers.filter((u) => u.role === 'driver').length,
+          usersCount: tenantUsers.length,
+          primaryAdmin: admin
+            ? { id: admin.id, name: admin.name, email: admin.email, phone: admin.phone }
+            : null,
+        };
+      });
     }
     const rows = await prisma.tenant.findMany({
-      include: { _count: { select: { vehicles: true, users: true } } },
+      include: {
+        _count: { select: { vehicles: true, users: true } },
+        users: {
+          where: { active: true },
+          select: { id: true, name: true, email: true, phone: true, role: true },
+          orderBy: { createdAt: 'asc' },
+        },
+      },
       orderBy: { createdAt: 'desc' },
     });
-    return rows.map((r) => ({
-      ...this.mapTenantRow(r),
-      vehiclesCount: r._count.vehicles,
-      usersCount: r._count.users,
-    }));
+    return rows.map((r) => {
+      const admin = r.users.find((u) => u.role === 'tenant_admin') || null;
+      return {
+        ...this.mapTenantRow(r),
+        vehiclesCount: r._count.vehicles,
+        driversCount: r.users.filter((u) => u.role === 'driver').length,
+        usersCount: r._count.users,
+        primaryAdmin: admin
+          ? { id: admin.id, name: admin.name, email: admin.email, phone: admin.phone || undefined }
+          : null,
+      };
+    });
   }
 
   async createTrialTenant(params: {
@@ -442,6 +476,7 @@ export class FleetRepository {
         status: 'TRIAL',
         trialEndsAt: trialEndsAt.toISOString(),
         maxVehicles: 100,
+        maxDrivers: 50,
         createdAt: nowIso,
         updatedAt: nowIso,
       };
@@ -475,6 +510,7 @@ export class FleetRepository {
           status: 'TRIAL',
           trialEndsAt,
           maxVehicles: 100,
+          maxDrivers: 50,
         },
       });
       const adminRow = await tx.user.create({
@@ -508,7 +544,183 @@ export class FleetRepository {
     };
   }
 
-  async updateTenantStatus(id: string, patch: { status?: TenantStatus; extendTrialDays?: number; plan?: string }): Promise<Tenant | null> {
+  async createTenantBySuperAdmin(params: {
+    name: string;
+    slug: string;
+    plan: 'STARTER' | 'BASIC' | 'PRO' | 'ENTERPRISE';
+    status: 'TRIAL' | 'ACTIVE' | 'SUSPENDED' | 'EXPIRED';
+    maxVehicles?: number;
+    maxDrivers?: number;
+    primaryColor?: string;
+    secondaryColor?: string;
+    adminName: string;
+    adminEmail: string;
+    adminPassword: string;
+    phone?: string;
+    trialDays?: number;
+  }): Promise<{ tenant: Tenant; admin: StoredUserRecord }> {
+    const slug = params.slug.trim().toLowerCase();
+    const email = params.adminEmail.trim().toLowerCase();
+    const cleanName = params.name.trim();
+    const shortName = cleanName.replace(/[^a-zA-Z0-9]/g, '').slice(0, 10).toUpperCase() || 'FLEET';
+    const trialDays = params.trialDays ?? 14;
+    const trialEndsAt = new Date(Date.now() + trialDays * 86_400_000);
+    const maxVehicles = params.maxVehicles ?? 50;
+    const maxDrivers = params.maxDrivers ?? 25;
+    const primaryColor = params.primaryColor || '#0f172a';
+    const secondaryColor = params.secondaryColor || '#2563eb';
+    const salt = generateSalt();
+    const passwordHash = hashPassword(params.adminPassword, salt);
+
+    if (!isDatabaseConnected()) {
+      const db = getMemoryDb();
+      if (db.tenants.some((t) => t.slug === slug)) throw new Error('SLUG_EXISTS');
+      if (db.users.some((u) => u.email.toLowerCase() === email)) throw new Error('EMAIL_EXISTS');
+      const nowIso = new Date().toISOString();
+      const tenant: Tenant = {
+        id: `tenant-${slug}-${crypto.randomBytes(2).toString('hex')}`,
+        slug,
+        brandName: cleanName,
+        shortName,
+        logoUrl: null,
+        faviconUrl: null,
+        primaryColor,
+        secondaryColor,
+        customDomain: null,
+        contactEmail: email,
+        phone: params.phone?.trim() || undefined,
+        timezone: 'America/Bogota',
+        currency: 'USD',
+        distanceUnit: 'km',
+        volumeUnit: 'L',
+        plan: params.plan,
+        status: params.status,
+        trialEndsAt: trialEndsAt.toISOString(),
+        maxVehicles,
+        maxDrivers,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      const admin: StoredUserRecord = {
+        id: `usr-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+        tenantId: tenant.id,
+        email,
+        role: 'tenant_admin',
+        name: params.adminName.trim(),
+        phone: params.phone?.trim() || undefined,
+        active: true,
+        mustChangePassword: false,
+        salt,
+        passwordHash,
+        createdAt: nowIso,
+      };
+      db.tenants.unshift(tenant);
+      db.users.push(admin);
+      return { tenant, admin };
+    }
+
+    const existingSlug = await prisma.tenant.findUnique({ where: { slug }, select: { id: true } });
+    if (existingSlug) throw new Error('SLUG_EXISTS');
+    const existingEmail = await prisma.user.findUnique({ where: { email }, select: { id: true } });
+    if (existingEmail) throw new Error('EMAIL_EXISTS');
+
+    const res = await prisma.$transaction(async (tx) => {
+      const tenantRow = await tx.tenant.create({
+        data: {
+          slug,
+          brandName: cleanName,
+          shortName,
+          primaryColor,
+          secondaryColor,
+          contactEmail: email,
+          phone: params.phone?.trim() || null,
+          plan: params.plan,
+          status: params.status,
+          trialEndsAt,
+          maxVehicles,
+          maxDrivers,
+        },
+      });
+      const adminRow = await tx.user.create({
+        data: {
+          tenantId: tenantRow.id,
+          email,
+          passwordHash,
+          salt,
+          role: 'tenant_admin',
+          name: params.adminName.trim(),
+          phone: params.phone?.trim() || null,
+          active: true,
+          mustChangePassword: false,
+        },
+      });
+      return { tenantRow, adminRow };
+    });
+
+    return {
+      tenant: this.mapTenantRow(res.tenantRow),
+      admin: {
+        id: res.adminRow.id,
+        tenantId: res.adminRow.tenantId,
+        email: res.adminRow.email,
+        role: res.adminRow.role as Role,
+        name: res.adminRow.name,
+        phone: res.adminRow.phone || undefined,
+        active: res.adminRow.active,
+        mustChangePassword: res.adminRow.mustChangePassword,
+        salt: res.adminRow.salt,
+        passwordHash: res.adminRow.passwordHash,
+        createdAt: res.adminRow.createdAt.toISOString(),
+      },
+    };
+  }
+
+  async findPrimaryTenantAdmin(tenantId: string): Promise<StoredUserRecord | null> {
+    if (!isDatabaseConnected()) {
+      return (
+        getMemoryDb().users.find((u) => u.tenantId === tenantId && u.role === 'tenant_admin' && u.active) ||
+        getMemoryDb().users.find((u) => u.tenantId === tenantId && u.active) ||
+        null
+      );
+    }
+    const row =
+      (await prisma.user.findFirst({
+        where: { tenantId, role: 'tenant_admin', active: true },
+        orderBy: { createdAt: 'asc' },
+      })) ??
+      (await prisma.user.findFirst({
+        where: { tenantId, active: true },
+        orderBy: { createdAt: 'asc' },
+      }));
+    if (!row) return null;
+    return {
+      id: row.id,
+      tenantId: row.tenantId,
+      email: row.email,
+      role: row.role as Role,
+      name: row.name,
+      phone: row.phone || undefined,
+      licenseNumber: row.licenseNumber || undefined,
+      specialty: row.specialty || undefined,
+      active: row.active,
+      mustChangePassword: row.mustChangePassword,
+      salt: row.salt,
+      passwordHash: row.passwordHash,
+      createdAt: row.createdAt.toISOString(),
+    };
+  }
+
+  async updateTenantStatus(
+    id: string,
+    patch: {
+      status?: TenantStatus;
+      extendTrialDays?: number;
+      plan?: string;
+      maxVehicles?: number;
+      maxDrivers?: number;
+      brandName?: string;
+    },
+  ): Promise<Tenant | null> {
     if (!isDatabaseConnected()) {
       const db = getMemoryDb();
       const idx = db.tenants.findIndex((t) => t.id === id);
@@ -521,6 +733,9 @@ export class FleetRepository {
         ...current,
         ...(patch.status ? { status: patch.status } : {}),
         ...(patch.plan ? { plan: patch.plan } : {}),
+        ...(typeof patch.maxVehicles === 'number' ? { maxVehicles: patch.maxVehicles } : {}),
+        ...(typeof patch.maxDrivers === 'number' ? { maxDrivers: patch.maxDrivers } : {}),
+        ...(patch.brandName ? { brandName: patch.brandName.trim() } : {}),
         trialEndsAt: nextTrial,
         updatedAt: new Date().toISOString(),
       };
@@ -537,6 +752,9 @@ export class FleetRepository {
       data: {
         ...(patch.status ? { status: patch.status } : {}),
         ...(patch.plan ? { plan: patch.plan } : {}),
+        ...(typeof patch.maxVehicles === 'number' ? { maxVehicles: patch.maxVehicles } : {}),
+        ...(typeof patch.maxDrivers === 'number' ? { maxDrivers: patch.maxDrivers } : {}),
+        ...(patch.brandName ? { brandName: patch.brandName.trim() } : {}),
         trialEndsAt: nextTrial,
       },
     });
